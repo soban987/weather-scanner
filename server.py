@@ -86,14 +86,24 @@ def scan(event,day,now,fetch=get):
                     else: obs,warnings=observed(fetch(AWC,{'ids':station,'format':'json','hours':hours}),station,day,tz,now)
                 except Exception: warnings.append('NOAA: nie udało się pobrać danych.')
             else: warnings.append('Doba jeszcze się nie rozpoczęła')
-            try:
-                f=fetch(FORECAST,{'latitude':lat,'longitude':lon,'timezone':tzname,'start_date':day.isoformat(),'end_date':day.isoformat(),'hourly':'temperature_2m'})
-                future=[]
-                for t,v in zip(f['hourly']['time'],f['hourly']['temperature_2m']):
-                    dt=datetime.fromisoformat(t).replace(tzinfo=tz)
-                    if dt.date()==day and dt>=now and number(v) is not None: future.append(float(v))
-                forecast=max(future) if future else None
-            except Exception: warnings.append('Open-Meteo: nie udało się pobrać prognozy.')
+            delta=(day-now.astimezone(tz).date()).days
+            if 0<=delta<=15:
+                try:
+                    f=fetch(FORECAST,{'latitude':lat,'longitude':lon,'timezone':tzname,'forecast_days':max(1,delta+1),'hourly':'temperature_2m','temperature_unit':'celsius'})
+                    future=[]
+                    for t,v in zip(f['hourly']['time'],f['hourly']['temperature_2m']):
+                        dt=datetime.fromisoformat(t).replace(tzinfo=tz)
+                        if dt.date()==day and dt>=now and number(v) is not None: future.append(float(v))
+                    forecast=max(future) if future else None
+                    if forecast is None: warnings.append('Open-Meteo: brak prognozowanych godzin w pozostałej części doby.')
+                except Exception as exc:
+                    import sys
+                    status=getattr(exc,'code',None)
+                    detail=f'HTTP {status}' if isinstance(status,int) else type(exc).__name__
+                    print(f'Open-Meteo forecast {station} {day}: {detail}: {exc}',file=sys.stderr,flush=True)
+                    warnings.append(f'Open-Meteo: nie udało się pobrać prognozy ({detail}).')
+            else:
+                warnings.append('Open-Meteo: data poza zakresem prognozy bieżącej.')
             cache[station]=(obs,warnings,forecast)
         obs,warnings,forecast=cache[station]
         row['observations']=obs; row['warnings']+=warnings; row['forecast_max']=forecast
