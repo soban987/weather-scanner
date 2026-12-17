@@ -9,6 +9,7 @@ from math import isfinite
 UTC=timezone.utc
 ROOT=Path(__file__).parent
 GAMMA='https://gamma-api.polymarket.com/events/slug/'
+CLOB_BOOKS='https://clob.polymarket.com/books'
 AWC='https://aviationweather.gov/api/data/metar'
 FORECAST='https://api.open-meteo.com/v1/forecast'
 STATIONS={'EGLC':('Europe/London',51.5053,0.0553),'EGLL':('Europe/London',51.4700,-0.4543),'EHAM':('Europe/Amsterdam',52.3086,4.7639),'LFPG':('Europe/Paris',49.0097,2.5479),'EDDB':('Europe/Berlin',52.3667,13.5033),'KJFK':('America/New_York',40.6413,-73.7781),'KLGA':('America/New_York',40.7769,-73.8740),'KORD':('America/Chicago',41.9742,-87.9073),'KLAX':('America/Los_Angeles',33.9416,-118.4085)}
@@ -47,6 +48,58 @@ def number(v):
     try:
         n=float(v); return n if isfinite(n) else None
     except (ValueError,TypeError): return None
+def valid_price(v):
+    n=number(v)
+    return n if n is not None and 0<=n<=1 else None
+def market_sides(m):
+    # Gamma's parallel outcome, price, and token-ID arrays; never infer NO from YES.
+    try: outcomes=as_list(m.get('outcomes'))
+    except (ValueError,TypeError): outcomes=[]
+    if not isinstance(outcomes,list): outcomes=[]
+    try: prices=as_list(m.get('outcomePrices'))
+    except (ValueError,TypeError): prices=[]
+    try: tokens=as_list(m.get('clobTokenIds'))
+    except (ValueError,TypeError): tokens=[]
+    out={}
+    for side in ('yes','no'):
+        indices=[i for i,v in enumerate(outcomes) if isinstance(v,str) and v.strip().lower()==side]
+        i=indices[0] if len(indices)==1 else None
+        p=valid_price(prices[i]) if i is not None and isinstance(prices,list) and i<len(prices) else None
+        token=str(tokens[i]) if i is not None and isinstance(tokens,list) and i<len(tokens) else ''
+        out[side]=(p,token if re.fullmatch(r'[0-9]{1,78}',token) else None)
+    if out['yes'][1] and out['yes'][1]==out['no'][1]:
+        out={side:(price,None) for side,(price,token) in out.items()}
+    return out
+def fetch_books(ids):
+    payload=json.dumps([{'token_id':token} for token in ids]).encode()
+    req=Request(CLOB_BOOKS,data=payload,headers={'User-Agent':'WeatherResearchScanner/1.5','Accept':'application/json','Content-Type':'application/json'},method='POST')
+    with urlopen(req,timeout=10) as r:
+        return json.loads(r.read(4000000))
+def book_map(markets,sides,books_fetch):
+    ids=set()
+    for m,side_map in zip(markets,sides):
+        if not m.get('closed') and m.get('acceptingOrders') is not False and m.get('enableOrderBook') is not False:
+            ids.update(token for _,token in side_map.values() if token)
+    ids=sorted(ids); books={}; failed=False
+    for i in range(0,len(ids),40):
+        chunk=ids[i:i+40]
+        try:
+            response=books_fetch(chunk)
+            if not isinstance(response,list): raise ValueError('invalid books response')
+            for book in response:
+                if isinstance(book,dict) and str(book.get('asset_id')) in chunk: books[str(book['asset_id'])]=book
+        except Exception as exc:
+            failed=True
+            print(f'CLOB quote read failed: {type(exc).__name__}',flush=True)
+    return books,failed
+def top_price(book,key):
+    if not isinstance(book,dict) or not isinstance(book.get(key),list): return None
+    vals=[]
+    for level in book[key]:
+        if not isinstance(level,dict): continue
+        p=valid_price(level.get('price')); size=number(level.get('size'))
+        if p is not None and size is not None and size>0: vals.append(p)
+    return (max(vals) if key=='bids' else min(vals)) if vals else None
 def observed(rows,station,day,tz,now):
     by_time={}; warnings=[]
     for r in rows:
@@ -64,15 +117,25 @@ def observed(rows,station,day,tz,now):
     if not data: warnings.append('Brak odczytów dla tej doby')
     elif now.astimezone(tz).date()==day and (now-datetime.fromisoformat(data[-1]['time'])).total_seconds()>7200: warnings.append('Ostatni odczyt ma ponad 2 godziny')
     return data,warnings
-def scan(event,day,now,fetch=get):
+def scan(event,day,now,fetch=get,books_fetch=fetch_books):
     results=[]; cache={}
-    for m in event.get('markets',[])[:60]:
+    markets=event.get('markets',[])[:60]; side_maps=[market_sides(m) for m in markets]
+    books,books_failed=book_map(markets,side_maps,books_fetch)
+    books_retrieved=datetime.now(UTC).isoformat()
+    for m,sides in zip(markets,side_maps):
         source,station,rules=official_source(event,m)
         row={'market':m.get('groupItemTitle') or m.get('question','?'),'source':source,'station':station,'rules':rules,'yes_reference':None,'best_ask_reported':number(m.get('bestAsk')),'best_bid_reported':number(m.get('bestBid')),'closed':m.get('closed'),'observations':[],'warnings':[],'forecast_max':None,'max_observed':None,'latest':None}
-        try:
-            outcomes=as_list(m.get('outcomes')); prices=as_list(m.get('outcomePrices'))
-            row['yes_reference']=number(prices[outcomes.index('Yes')])
-        except (ValueError,IndexError,TypeError): row['warnings'].append('Nie rozpoznano ceny YES')
+        active=not m.get('closed') and m.get('acceptingOrders') is not False and m.get('enableOrderBook') is not False
+        for side,(price,token) in sides.items():
+            row[side+'_reference']=price
+            book=books.get(token) if active else None
+            row[side+'_bid']=top_price(book,'bids')
+            row[side+'_ask']=top_price(book,'asks')
+            row[side+'_book_available']=book is not None
+            row[side+'_book_timestamp']=book.get('timestamp') if book else None
+        row['quotes_retrieved_utc']=books_retrieved if active and any(row[side+'_book_available'] for side in sides) else None
+        row['quotes_status']='closed' if not active else 'partial' if not all(row[side+'_book_available'] for side in sides) else 'available'
+        if active and books_failed and row['quotes_status']!='available': row['warnings'].append('CLOB: nie udało się pobrać wszystkich ofert.')
         if station not in STATIONS:
             row['warnings'].append('Źródło lub strefa stacji nieobsługiwana. Sprawdź zasady ręcznie.'); results.append(row); continue
         tzname,lat,lon=STATIONS[station]; tz=ZoneInfo(tzname); row['timezone']=tzname
@@ -113,11 +176,14 @@ def scan(event,day,now,fetch=get):
     return {'event':event.get('title'),'slug':event.get('slug'),'day':day.isoformat(),'retrieved_utc':now.isoformat(),'rows':results}
 def demo():
     now=datetime(2026,12,16,2,46,tzinfo=UTC)
-    event={'title':'Londyn – przykład fikcyjny','slug':'demo','markets':[{'groupItemTitle':f'{t}°C','resolutionSource':AWC+'?ids=EGLC&format=raw','description':'Fikcyjne reguły demonstracyjne.','outcomes':['Yes','No'],'outcomePrices':[p,1-p]} for t,p in [(12,.06),(13,.81),(14,.13)]]}
+    event={'title':'Londyn – przykład fikcyjny','slug':'demo','markets':[{'groupItemTitle':f'{t}°C','resolutionSource':AWC+'?ids=EGLC&format=raw','description':'Fikcyjne reguły demonstracyjne.','outcomes':['Yes','No'],'outcomePrices':[p,1-p],'clobTokenIds':[str(t*2),str(t*2+1)]} for t,p in [(12,.06),(13,.81),(14,.13)]]}
     def fake(url,params):
         if url==AWC: return [{'icaoId':'EGLC','obsTime':int(datetime(2026,12,16,h,50,tzinfo=UTC).timestamp()),'temp':v,'rawOb':'FIKCYJNY METAR'} for h,v in [(0,13),(1,12)]]
         return {'hourly':{'time':['2026-12-16T03:00','2026-12-16T12:00'],'temperature_2m':[12,13.3]}}
-    report=scan(event,now.date(),now,fake); report['demo']=True; return report
+    def fake_books(ids):
+        prices={'24':.06,'25':.94,'26':.81,'27':.19,'28':.13,'29':.87}
+        return [{'asset_id':t,'timestamp':'DEMO','bids':[{'price':str(round(prices[t]-.01,2)),'size':'100'}],'asks':[{'price':str(round(prices[t]+.01,2)),'size':'80'}]} for t in ids if t in prices]
+    report=scan(event,now.date(),now,fake,fake_books); report['demo']=True; return report
 def png(n):
     def chunk(t,d): return struct.pack('!I',len(d))+t+d+struct.pack('!I',zlib.crc32(t+d)&0xffffffff)
     rows=[]
